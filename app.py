@@ -1496,10 +1496,10 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
                             strict_in_week = b_week_blocked_days(x) if b_block_strict else b_week_non_dil_blocked(x)
                             g_pen = group_penalty(cur_a, x)
                             dual_pen = 1 if x == cur_a else 0
-                            # MASTER B-WEEK TUPLE: strict rest flex and cross-rota back-to-back come first (only overridden if only option)
+                            # MASTER B-WEEK TUPLE: avoid cross-rota back-to-back (A<->B) first, then rest flex, then runaway/leave/group/fairness
                             if allow_dual_cover:
-                                return (dual_pen, rest_flex, rest_flex_depth, cross_pen, is_runaway, monday_guard, strict_in_week, int(round(fot)), g_pen, fot)
-                            return (rest_flex, rest_flex_depth, cross_pen, is_runaway, monday_guard, strict_in_week, int(round(fot)), g_pen, fot)
+                                return (dual_pen, cross_pen, rest_flex, rest_flex_depth, is_runaway, strict_in_week, g_pen, monday_guard, int(round(fot)), fot)
+                            return (cross_pen, rest_flex, rest_flex_depth, is_runaway, strict_in_week, g_pen, monday_guard, int(round(fot)), fot)
                         cur_b = min(avail_week, key=week_score)
                         b_consec_weeks = 1
                     else:
@@ -1567,7 +1567,7 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
                                 same_wk_pen = 1 if x in recent_b_shifts and (curr_d - recent_b_shifts[x]).days < 7 else 0
                                 g_pen = group_penalty(da_i, x)
                                 dual_pen = 1 if x == da_i else 0
-                                return (dual_pen, rest_flex, rest_flex_depth, cross_pen, same_wk_pen, int(round(not_over)), g_pen, not_over)
+                                return (dual_pen, cross_pen, rest_flex, rest_flex_depth, same_wk_pen, g_pen, int(round(not_over)), not_over)
                             best_n = min(avail_n, key=just_nights_score)
                             row["Nights"] = name_map.get(best_n, "UNCOVERED")
                             add_score(best_n, "Nights", curr_d)
@@ -1609,7 +1609,7 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
                                     fot = get_fairness_over_target(x)
                                     g_pen = group_penalty(da_i, x)
                                     dual_pen = 1 if x == da_i else 0
-                                    return (dual_pen, rest_flex, rest_flex_depth, cross_pen, int(round(fot)), g_pen, fot)
+                                    return (dual_pen, cross_pen, rest_flex, rest_flex_depth, g_pen, int(round(fot)), fot)
                                 cur_b = min(avail_wknd, key=wknd_score)
                             else:
                                 cur_b = "UNCOVERED"
@@ -1662,13 +1662,13 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
                                     dil_night_catchup = -1 if misses_other_b_night and not_over < 1.0 else 0
                                     needs_nights = 0 if not_over < 0 else 1
                                     if allow_dual_cover:
-                                        return (dual_pen, rest_flex, rest_flex_depth, cross_pen, is_runaway, dil_night_catchup, needs_nights, int(round(not_over)), int(round(fot)), g_pen, fot)
-                                    return (rest_flex, rest_flex_depth, cross_pen, is_runaway, dil_night_catchup, needs_nights, int(round(not_over)), int(round(fot)), g_pen, fot)
+                                        return (dual_pen, cross_pen, rest_flex, rest_flex_depth, is_runaway, g_pen, dil_night_catchup, needs_nights, int(round(not_over)), int(round(fot)), fot)
+                                    return (cross_pen, rest_flex, rest_flex_depth, is_runaway, g_pen, dil_night_catchup, needs_nights, int(round(not_over)), int(round(fot)), fot)
                                 else:
                                     save_for_b_night = 1 if (x_dil in DAY_NAMES and DAY_NAMES.index(x_dil) in active_b_nights and not_over < 1.0) or not_over < -0.5 else 0
                                     if allow_dual_cover:
-                                        return (dual_pen, rest_flex, rest_flex_depth, cross_pen, is_runaway, save_for_b_night, int(round(fot)), -int(round(not_over)), g_pen, fot)
-                                    return (rest_flex, rest_flex_depth, cross_pen, is_runaway, save_for_b_night, int(round(fot)), -int(round(not_over)), g_pen, fot)
+                                        return (dual_pen, cross_pen, rest_flex, rest_flex_depth, is_runaway, g_pen, save_for_b_night, int(round(fot)), -int(round(not_over)), fot)
+                                    return (cross_pen, rest_flex, rest_flex_depth, is_runaway, g_pen, save_for_b_night, int(round(fot)), -int(round(not_over)), fot)
                             best = min(avail, key=daily_score)
                             row["Consultant B"] = name_map.get(best)
                             add_score(best, "B_days", curr_d)
@@ -1910,9 +1910,9 @@ def _schedule_extra_shift(ex_cfg, consultants, leave_df, sel_s, sel_e, fte_hist_
                         r_depth = -r_diff if r_flex > 0 else 0
                         return (
                             1 if x in busy_by_date.get(d, set()) else 0,
+                            ex_cross_pen(x, d),
                             r_flex,
                             r_depth,
-                            ex_cross_pen(x, d),
                             sim_counts[x] / max(0.1, fte_ex(x, d)),
                         )
                     cur_c = min(cands, key=ex_score)
@@ -1937,9 +1937,9 @@ def _schedule_extra_shift(ex_cfg, consultants, leave_df, sel_s, sel_e, fte_hist_
                         r_depth = -r_diff if r_flex > 0 else 0
                         return (
                             1 if x in busy_by_date.get(d, set()) else 0,
+                            ex_cross_pen(x, d),
                             r_flex,
                             r_depth,
-                            ex_cross_pen(x, d),
                             sim_counts[x] / max(0.1, fte_ex(x, d)),
                         )
                     day_doc = min(cands_day, key=ex_day_score)
@@ -2253,16 +2253,43 @@ def recompute_summary_from_rota(rota_df, summ_df, state_dict, prev_rota_df=None)
                     if in_fy:
                         fy_sl[ini] += 1
 
-    if prev_rota_df is not None and not prev_rota_df.empty and "Date" in prev_rota_df.columns:
+    prior_a_map = {i: 0 for i in inis}
+    prior_b_map = {i: 0 for i in inis}
+    prior_n_map = {i: 0 for i in inis}
+    prior_bh_map = {i: 0 for i in inis}
+    has_prev_rows = prev_rota_df is not None and not prev_rota_df.empty and "Date" in prev_rota_df.columns
+    if has_prev_rows:
+        _, pca, pcb, pcn = _detect_rota_cols(prev_rota_df, a_name, b_name)
         for _, prow in prev_rota_df.iterrows():
             pd_d = parse_any_date(prow.get("Date"))
-            if pd_d and fs <= pd_d <= fe:
+            if pd_d is None:
+                continue
+            if fs <= pd_d <= fe:
                 for ini in inis:
                     mk = safe_ini(prow.get(ini))
                     if mk == "AL":
                         fy_al[ini] += 1
                     elif mk == "SL":
                         fy_sl[ini] += 1
+            if pd_d < ps and ys <= pd_d <= ye:
+                is_pbh = pd_d.weekday() < 5 and uk_holidays is not None and pd_d in uk_holidays
+                pai = resolve_ini(prow.get(pca)) if pca else None
+                pbi = resolve_ini(prow.get(pcb)) if pcb else None
+                pni = resolve_ini(prow.get(pcn)) if pcn else None
+                if pai in prior_a_map:
+                    prior_a_map[pai] += 1
+                    if is_pbh:
+                        prior_bh_map[pai] += 1
+                if pbi in prior_b_map:
+                    prior_b_map[pbi] += 1
+                    if is_pbh:
+                        prior_bh_map[pbi] += 1
+                if pni in prior_n_map:
+                    prior_n_map[pni] += 1
+        out[f"Prior YTD {a_name}"] = out["Initials"].map(prior_a_map)
+        out[f"Prior YTD {b_name}"] = out["Initials"].map(prior_b_map)
+        out["Prior YTD Nights"] = out["Initials"].map(prior_n_map)
+        out["Prior YTD BH"] = out["Initials"].map(prior_bh_map)
 
     prior_a = out[f"Prior YTD {a_name}"] if f"Prior YTD {a_name}" in out.columns else 0
     prior_b = out[f"Prior YTD {b_name}"] if f"Prior YTD {b_name}" in out.columns else 0
@@ -2346,9 +2373,25 @@ def _write_live_summary(ws, summary_df, rota_df, state_dict, prev_rota_df=None):
             base += f'+COUNTIFS({rng(col)},$A{r},{dr},">="&${vl}${lo},{dr},"<="&${vl}${hi})'
         return base
 
+    pca = _col(prev_rota_df, a_name) if has_prev else None
+    pcb = _col(prev_rota_df, b_name) if has_prev else None
+    pcn = _col(prev_rota_df, "Nights") if has_prev else None
+    pdr = prng("A") if has_prev else None
+
+    def pcnt(col, r, lo, hi, match_ini=True):
+        base = f'COUNTIFS({prng(col)},$B{r},{pdr},">="&${vl}${lo},{pdr},"<="&${vl}${hi},{pdr},"<"&${vl}$1)'
+        if match_ini:
+            base += f'+COUNTIFS({prng(col)},$A{r},{pdr},">="&${vl}${lo},{pdr},"<="&${vl}${hi},{pdr},"<"&${vl}$1)'
+        return base
+
     bh_dates = []
     if uk_holidays is not None:
         lo_d, hi_d = min(ps, ys), max(pe, ye)
+        if has_prev and "Date" in prev_rota_df.columns:
+            p_dates = [parse_any_date(x) for x in prev_rota_df["Date"]]
+            p_dates = [x for x in p_dates if x]
+            if p_dates:
+                lo_d = min(lo_d, min(p_dates))
         d = lo_d
         while d <= hi_d:
             if d.weekday() < 5 and d in uk_holidays:
@@ -2358,8 +2401,12 @@ def _write_live_summary(ws, summary_df, rota_df, state_dict, prev_rota_df=None):
         bh_ws = ws.parent.create_sheet("BH_Dates")
         bh_ws.append(["Date", "Bank Holiday", a_name, b_name])
         for idx_bh, d in enumerate(bh_dates, start=2):
-            f_a = f'=IF(AND($A{idx_bh}>=Summary!${vl}$3,$A{idx_bh}<=Summary!${vl}$4),IFERROR(INDEX({rng(ca)},MATCH($A{idx_bh},{dr},0)),""),"")'
-            f_b = f'=IF(AND($A{idx_bh}>=Summary!${vl}$3,$A{idx_bh}<=Summary!${vl}$4),IFERROR(INDEX({rng(cb)},MATCH($A{idx_bh},{dr},0)),""),"")'
+            if has_prev and pca and pcb:
+                f_a = f'=IFERROR(INDEX({rng(ca)},MATCH($A{idx_bh},{dr},0))&"",IFERROR(INDEX({prng(pca)},MATCH($A{idx_bh},{pdr},0))&"",""))'
+                f_b = f'=IFERROR(INDEX({rng(cb)},MATCH($A{idx_bh},{dr},0))&"",IFERROR(INDEX({prng(pcb)},MATCH($A{idx_bh},{pdr},0))&"",""))'
+            else:
+                f_a = f'=IFERROR(INDEX({rng(ca)},MATCH($A{idx_bh},{dr},0))&"","")'
+                f_b = f'=IFERROR(INDEX({rng(cb)},MATCH($A{idx_bh},{dr},0))&"","")'
             bh_ws.append([d, uk_holidays.get(d), f_a, f_b])
         for row in bh_ws.iter_rows(min_row=2, max_col=1):
             row[0].number_format = "DD/MM/YYYY"
@@ -2368,11 +2415,30 @@ def _write_live_summary(ws, summary_df, rota_df, state_dict, prev_rota_df=None):
         bh_ws.column_dimensions["C"].width = 22
         bh_ws.column_dimensions["D"].width = 22
         bh_last = len(bh_dates) + 1
+        bh_dr = f"BH_Dates!$A$2:$A${bh_last}"
+        bh_cr = f"BH_Dates!$C$2:$C${bh_last}"
+        bh_dr_b = f"BH_Dates!$D$2:$D${bh_last}"
 
     for r in range(2, n_rows + 2):
         ini = safe_ini(summary_df.iloc[r - 2]["Initials"])
         fname = safe_raw(summary_df.iloc[r - 2].get("Full Name", ""))
         match_both = bool(ini and fname and ini.upper() != fname.upper())
+
+        if has_prev and pca and pcb and pcn:
+            ws[f"{sc[f'Prior YTD {a_name}']}{r}"] = f"={pcnt(pca, r, 3, 4, match_both)}"
+            ws[f"{sc[f'Prior YTD {b_name}']}{r}"] = f"={pcnt(pcb, r, 3, 4, match_both)}"
+            ws[f"{sc['Prior YTD Nights']}{r}"] = f"={pcnt(pcn, r, 3, 4, match_both)}"
+            if bh_dates:
+                pbh_f = (
+                    f'COUNTIFS({bh_cr},$B{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},"<"&${vl}$1)'
+                    f'+COUNTIFS({bh_dr_b},$B{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},"<"&${vl}$1)'
+                )
+                if match_both:
+                    pbh_f += (
+                        f'+COUNTIFS({bh_cr},$A{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},"<"&${vl}$1)'
+                        f'+COUNTIFS({bh_dr_b},$A{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},"<"&${vl}$1)'
+                    )
+                ws[f"{sc['Prior YTD BH']}{r}"] = f"={pbh_f}"
 
         ws[f"{sc[f'Period {a_name}']}{r}"] = f"={cnt(ca, r, 1, 2, match_both)}"
         ws[f"{sc[f'Period {b_name}']}{r}"] = f"={cnt(cb, r, 1, 2, match_both)}"
@@ -2383,9 +2449,15 @@ def _write_live_summary(ws, summary_df, rota_df, state_dict, prev_rota_df=None):
         ws[f"{sc['YTD Nights']}{r}"] = f"={sc['Prior YTD Nights']}{r}+{cnt(cn, r, 3, 4, match_both)}"
         ws[f"{sc[f'YTD Total ({a_name}+Nights)']}{r}"] = f"={sc[f'YTD {a_name}']}{r}+{sc['YTD Nights']}{r}"
         if bh_dates:
-            bh_f = f"COUNTIF(BH_Dates!$C$2:$C${bh_last},$B{r})+COUNTIF(BH_Dates!$D$2:$D${bh_last},$B{r})"
+            bh_f = (
+                f'COUNTIFS({bh_cr},$B{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},">="&${vl}$1)'
+                f'+COUNTIFS({bh_dr_b},$B{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},">="&${vl}$1)'
+            )
             if match_both:
-                bh_f += f"+COUNTIF(BH_Dates!$C$2:$C${bh_last},$A{r})+COUNTIF(BH_Dates!$D$2:$D${bh_last},$A{r})"
+                bh_f += (
+                    f'+COUNTIFS({bh_cr},$A{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},">="&${vl}$1)'
+                    f'+COUNTIFS({bh_dr_b},$A{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},">="&${vl}$1)'
+                )
             ws[f"{sc['YTD BH']}{r}"] = f"={sc['Prior YTD BH']}{r}+{bh_f}"
         else:
             ws[f"{sc['YTD BH']}{r}"] = f"={sc['Prior YTD BH']}{r}"
@@ -2510,6 +2582,8 @@ def load_master_into_state(file_bytes):
         st.session_state.fte_history_base = hist
         restored.append("FTE history")
     st.session_state.suggested_start = None
+    st.session_state.suggested_ytd_start = None
+    st.session_state.suggested_ytd_end = None
     if "State" in xls.sheet_names:
         df_state = pd.read_excel(xls, sheet_name="State")
         if df_state.shape[1] >= 2:
@@ -2517,6 +2591,12 @@ def load_master_into_state(file_bytes):
             pe = parse_any_date(sd.get("PERIOD_END"))
             if pe:
                 st.session_state.suggested_start = pe + timedelta(days=1)
+            ys_st = parse_any_date(sd.get("YTD_START"))
+            ye_st = parse_any_date(sd.get("YTD_END"))
+            if ys_st:
+                st.session_state.suggested_ytd_start = ys_st
+            if ye_st:
+                st.session_state.suggested_ytd_end = ye_st
     st.session_state.master_bytes = file_bytes
     st.session_state.editor_ver += 1
     return restored
@@ -2798,11 +2878,13 @@ def main():
         def_e = datetime(def_s.year, 12, 31).date()
         if def_e <= def_s:
             def_e = def_s + timedelta(days=182)
+        def_ytd_s = ss.get("suggested_ytd_start") or datetime(def_s.year, 1, 1).date()
+        def_ytd_e = ss.get("suggested_ytd_end") or datetime(def_s.year, 12, 31).date()
         c_p1, c_p2, c_y1, c_y2 = st.columns(4)
-        with c_p1: sel_s = st.date_input("Start New Rota:", value=def_s, format="DD/MM/YYYY")
-        with c_p2: sel_e = st.date_input("End New Rota:", value=max(def_e, sel_s), min_value=sel_s, format="DD/MM/YYYY")
-        with c_y1: ytd_s = st.date_input("YTD Start Date:", value=datetime(sel_s.year, 1, 1).date(), format="DD/MM/YYYY")
-        with c_y2: ytd_e = st.date_input("YTD End Date:", value=datetime(sel_s.year, 12, 31).date(), format="DD/MM/YYYY")
+        with c_p1: sel_s = st.date_input("Start New Rota:", value=def_s, format="DD/MM/YYYY", key=f"sel_s_{ss.editor_ver}")
+        with c_p2: sel_e = st.date_input("End New Rota:", value=max(def_e, sel_s), min_value=sel_s, format="DD/MM/YYYY", key=f"sel_e_{ss.editor_ver}")
+        with c_y1: ytd_s = st.date_input("YTD Start Date:", value=def_ytd_s, format="DD/MM/YYYY", key=f"ytd_s_{ss.editor_ver}")
+        with c_y2: ytd_e = st.date_input("YTD End Date:", value=def_ytd_e, format="DD/MM/YYYY", key=f"ytd_e_{ss.editor_ver}")
 
         st.markdown("---")
         st.subheader("Inputs & Overrides")
@@ -2848,7 +2930,7 @@ def main():
 
         st.markdown("---")
         if st.button("Generate Final Rota", type="primary"):
-            memory_file = legacy_f if legacy_f is not None else (io.BytesIO(ss.master_bytes) if ss.master_bytes else None)
+            memory_file = io.BytesIO(legacy_f.getvalue()) if legacy_f is not None else (io.BytesIO(ss.master_bytes) if ss.master_bytes else None)
             try:
                 with st.spinner("Solving A-weeks and B-shifts..."):
                     rota, summ, state, prev_rota_df, warns, fte_hist_out = run_rota_v2(
@@ -2864,6 +2946,10 @@ def main():
             @st.fragment
             def render_rota_results_fragment():
                 base_rota, base_summ, state, res_e, prev_rota_df, warns, res_shifts, res_staff, res_fte_hist = ss.rota_result
+                if prev_rota_df is not None and not prev_rota_df.empty:
+                    st.info(f"Previous Period Rota loaded: **{prev_rota_df['Date'].iloc[0]}** to **{prev_rota_df['Date'].iloc[-1]}** ({len(prev_rota_df)} days) — carried into the **Previous Period Rota** tab (last 12 months visible), **BH_Dates**, **Prior YTD**, and rest-gap checks.")
+                else:
+                    st.warning("No previous rota history before the start date was found in the uploaded file — the **Previous Period Rota** tab and **Prior YTD** counts will be empty. Upload a Master Excel or Legacy Previous Rota containing earlier dates to include prior shifts, BH history, and handover rest gaps.")
                 for w in warns:
                     st.warning(w)
 
@@ -2949,7 +3035,14 @@ def main():
                         live_rota.loc[orig_indices, lc_name] = norm_l
                         has_changes = True
 
-                live_summ = recompute_summary_from_rota(live_rota, base_summ, state, prev_rota_df) if has_changes else base_summ
+                live_state = dict(state)
+                cur_ytd_s_str = to_date(ytd_s).strftime("%d/%m/%Y")
+                cur_ytd_e_str = to_date(ytd_e).strftime("%d/%m/%Y")
+                ytd_changed = (live_state.get("YTD_START") != cur_ytd_s_str or live_state.get("YTD_END") != cur_ytd_e_str)
+                live_state["YTD_START"] = cur_ytd_s_str
+                live_state["YTD_END"] = cur_ytd_e_str
+
+                live_summ = recompute_summary_from_rota(live_rota, base_summ, live_state, prev_rota_df) if (has_changes or ytd_changed) else base_summ
                 live_view = live_rota.iloc[: idx[-1] + 1] if len(idx) else live_rota
 
                 uncovered = int(live_view.drop(columns=["Date", "Day"]).isin(["UNCOVERED"]).sum().sum())
@@ -2957,14 +3050,14 @@ def main():
                     st.error(f"{uncovered} cell(s) UNCOVERED in the selected period. Click the cell(s) above to assign a consultant or relax Min Rest Weeks.")
 
                 st.subheader("Fairness Calculator (Live Summary)")
-                st.caption("Updates automatically when you edit shifts or leave in the Rota above, and uses live Excel formulas in the downloaded Master file.")
+                st.caption("Updates automatically when you edit shifts, leave, or YTD dates, and uses live Excel formulas in the downloaded Master file.")
                 st.dataframe(live_summ, use_container_width=True)
                 with st.expander("FTE history recorded in the Master file"):
                     st.dataframe(res_fte_hist, use_container_width=True)
 
                 latest_shifts = ss.get("latest_config_shifts", res_shifts)
                 latest_staff = ss.get("latest_config_staff", res_staff)
-                xbytes = export_master_excel(latest_shifts, latest_staff, live_rota, live_summ, state, prev_rota_df, res_fte_hist)
+                xbytes = export_master_excel(latest_shifts, latest_staff, live_rota, live_summ, live_state, prev_rota_df, res_fte_hist)
                 st.download_button("Download Master Excel", xbytes.getvalue(), f"Master_Rota_{datetime.now().strftime('%d_%m_%Y')}.xlsx",
                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
 
