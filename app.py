@@ -1791,26 +1791,23 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
         rota_data.append(row)
         curr_d += timedelta(days=1)
 
-    # AL / SL days requested in the Period and in the Financial GOSH Year (1 Apr to 31 Mar)
-    fy_s, fy_e = gosh_fy_bounds(curr_d_start, fin_d)
-    leave_ct = {i: {"AL_p": 0, "SL_p": 0, "AL_fy": 0, "SL_fy": 0} for i in active_initials}
+    # AL / SL days requested in the Period and in the YTD window
+    leave_ct = {i: {"AL_p": 0, "SL_p": 0, "AL_ytd": 0, "SL_ytd": 0} for i in active_initials}
     for r_row in rota_data:
         r_d = datetime.strptime(r_row["Date"], "%d/%m/%Y").date()
         for i in active_initials:
             mk = r_row.get(i)
             if mk in ("AL", "SL"):
                 if curr_d_start <= r_d <= fin_d: leave_ct[i][mk + "_p"] += 1
-                if fy_s <= r_d <= fy_e: leave_ct[i][mk + "_fy"] += 1
+                if ytd_s_d <= r_d <= ytd_e_d: leave_ct[i][mk + "_ytd"] += 1
 
     state = {"A_MASTER_SEQ": ",".join(master_a_seq), "B_QUEUE": ",".join(active_initials),
              "CURRENT_A": final_cur_a or "", "CURRENT_B": final_cur_b or ""}
-    summ = [{"Initials": k, "FTE A": fte_a_at(k, fin_d), "FTE B": fte_b_at(k, fin_d),
+    summ = [{"Initials": k,
              "Period A": period_counts[k]["A_days"], "Period B": period_counts[k]["B_days"], "Period Nights": period_counts[k]["Nights"],
-             "Period Total (A+N)": period_counts[k]["A_days"] + period_counts[k]["Nights"],
-             "YTD A": counts[k]["A_days"], "YTD B": counts[k]["B_days"], "YTD Nights": counts[k]["Nights"],
-             "YTD Total (A+N)": counts[k]["A_days"] + counts[k]["Nights"], "YTD BH": counts[k]["BH_days"],
-             "Period AL (days)": leave_ct[k]["AL_p"], "Period SL (days)": leave_ct[k]["SL_p"],
-             "GOSH Year AL (days)": leave_ct[k]["AL_fy"], "GOSH Year SL (days)": leave_ct[k]["SL_fy"]} for k in active_initials]
+             "YTD A": counts[k]["A_days"], "YTD B": counts[k]["B_days"], "YTD Nights": counts[k]["Nights"], "YTD BH": counts[k]["BH_days"],
+             "Period AL": leave_ct[k]["AL_p"], "Period SL": leave_ct[k]["SL_p"],
+             "YTD AL": leave_ct[k]["AL_ytd"], "YTD SL": leave_ct[k]["SL_ytd"]} for k in active_initials]
     return pd.DataFrame(rota_data), pd.DataFrame(summ), state
 
 
@@ -2166,46 +2163,34 @@ def run_rota_v2(leave_df, staff_df, shifts_df, sel_s, sel_e, ytd_s, ytd_e, locum
                 if s_d <= rd <= e_d: p_n[n_ini] += 1
                 if ys_d <= rd <= ye_d: y_n[n_ini] += 1
         summ["Period Nights"] = summ["Initials"].map(p_n)
-        summ["Period Total (A+N)"] = summ["Period A"] + summ["Period Nights"]
         summ["YTD Nights"] = summ["Initials"].map(y_n)
-        summ["YTD Total (A+N)"] = summ["YTD A"] + summ["YTD Nights"]
 
     summ = summ.rename(columns={
-        "FTE A": f"FTE {a_name}", "FTE B": f"FTE {b_name}",
-        "Period A": f"Period {a_name}", "Period B": f"Period {b_name}", "Period Total (A+N)": f"Period Total ({a_name}+Nights)",
-        "YTD A": f"YTD {a_name}", "YTD B": f"YTD {b_name}", "YTD Total (A+N)": f"YTD Total ({a_name}+Nights)"})
+        "Period A": f"Period {a_name}", "Period B": f"Period {b_name}",
+        "YTD A": f"YTD {a_name}", "YTD B": f"YTD {b_name}"})
     name_lookup = {safe_ini(c["Initials"]): c.get("Full Name", "") for c in consultants}
     summ.insert(1, "Full Name", summ["Initials"].map(name_lookup))
 
-    # Add AL / SL days from Previous Period Rota that fall inside the Financial GOSH Year (1 Apr to 31 Mar)
-    fy_s, fy_e = gosh_fy_bounds(sel_s, sel_e)
+    # Add AL / SL days from Previous Period Rota that fall inside the YTD window (before sel_s)
+    ps_d, ys_d, ye_d = to_date(sel_s), to_date(ytd_s), to_date(ytd_e)
     prev_df = mem["prev_rota_df"]
     if prev_df is not None and not prev_df.empty and "Date" in prev_df.columns:
         prev_al = {i: 0 for i in summ["Initials"]}
         prev_sl = {i: 0 for i in summ["Initials"]}
         for _, prow in prev_df.iterrows():
             pd_d = parse_any_date(prow.get("Date"))
-            if pd_d and fy_s <= pd_d <= fy_e:
+            if pd_d and pd_d < ps_d and ys_d <= pd_d <= ye_d:
                 for ini in prev_al:
                     mk = safe_ini(prow.get(ini))
                     if mk == "AL": prev_al[ini] += 1
                     elif mk == "SL": prev_sl[ini] += 1
-        summ["GOSH Year AL (days)"] = summ["GOSH Year AL (days)"] + summ["Initials"].map(prev_al)
-        summ["GOSH Year SL (days)"] = summ["GOSH Year SL (days)"] + summ["Initials"].map(prev_sl)
-
-    # Worked BEFORE this period (within the YTD window): fixed starting point for the live Excel shift formulas
-    prior = mem["counts"]
-    summ[f"Prior YTD {a_name}"] = summ["Initials"].map(lambda i: prior.get(i, {}).get("A_days", 0))
-    summ[f"Prior YTD {b_name}"] = summ["Initials"].map(lambda i: prior.get(i, {}).get("B_days", 0))
-    summ["Prior YTD Nights"] = summ["Initials"].map(lambda i: prior.get(i, {}).get("Nights", 0))
-    summ["Prior YTD BH"] = summ["Initials"].map(lambda i: prior.get(i, {}).get("BH_days", 0))
+        summ["YTD AL"] = summ["YTD AL"] + summ["Initials"].map(prev_al)
+        summ["YTD SL"] = summ["YTD SL"] + summ["Initials"].map(prev_sl)
 
     state["PERIOD_START"] = to_date(sel_s).strftime("%d/%m/%Y")
     state["PERIOD_END"] = to_date(sel_e).strftime("%d/%m/%Y")
     state["YTD_START"] = to_date(ytd_s).strftime("%d/%m/%Y")
     state["YTD_END"] = to_date(ytd_e).strftime("%d/%m/%Y")
-    state["GOSH_FY_START"] = fy_s.strftime("%d/%m/%Y")
-    state["GOSH_FY_END"] = fy_e.strftime("%d/%m/%Y")
     state["ENGINE_A_SHIFT"], state["ENGINE_B_SHIFT"] = a_name, b_name
 
     if unscheduled_extras:
@@ -2214,21 +2199,19 @@ def run_rota_v2(leave_df, staff_df, shifts_df, sel_s, sel_e, ytd_s, ytd_e, locum
 
 
 def recompute_summary_from_rota(rota_df, summ_df, state_dict, prev_rota_df=None):
-    """Recalculates the Summary (Fairness Calculator) DataFrame live from rota_df so any manual edits
-    made in the interactive Rota preview immediately update Period, YTD, BH, and AL/SL counts."""
+    """Recalculates the simplified Summary (Fairness Calculator) DataFrame live from rota_df + prev_rota_df
+    so any manual edits to shifts, leave, or YTD dates update immediately."""
     if rota_df is None or summ_df is None or summ_df.empty:
         return summ_df
-    out = summ_df.copy()
+    out = summ_df[["Initials", "Full Name"]].copy()
     a_name = state_dict.get("ENGINE_A_SHIFT", "Consultant A")
     b_name = state_dict.get("ENGINE_B_SHIFT", "Consultant B")
     ps = parse_any_date(state_dict.get("PERIOD_START"))
     pe = parse_any_date(state_dict.get("PERIOD_END"))
     ys = parse_any_date(state_dict.get("YTD_START"))
     ye = parse_any_date(state_dict.get("YTD_END"))
-    fs = parse_any_date(state_dict.get("GOSH_FY_START")) or (gosh_fy_bounds(ps, pe)[0] if ps and pe else None)
-    fe = parse_any_date(state_dict.get("GOSH_FY_END")) or (gosh_fy_bounds(ps, pe)[1] if ps and pe else None)
-    if not all([ps, pe, ys, ye, fs, fe]):
-        return out
+    if not all([ps, pe, ys, ye]):
+        return summ_df
 
     inis = [safe_ini(i) for i in out["Initials"]]
     token_to_ini = {}
@@ -2255,8 +2238,8 @@ def recompute_summary_from_rota(rota_df, summ_df, state_dict, prev_rota_df=None)
     ytd_bh = {i: 0 for i in inis}
     per_al = {i: 0 for i in inis}
     per_sl = {i: 0 for i in inis}
-    fy_al = {i: 0 for i in inis}
-    fy_sl = {i: 0 for i in inis}
+    ytd_al = {i: 0 for i in inis}
+    ytd_sl = {i: 0 for i in inis}
 
     for _, r_row in rota_df.iterrows():
         dt = parse_any_date(r_row.get("Date"))
@@ -2264,7 +2247,6 @@ def recompute_summary_from_rota(rota_df, summ_df, state_dict, prev_rota_df=None)
             continue
         in_per = ps <= dt <= pe
         in_ytd = ys <= dt <= ye
-        in_fy = fs <= dt <= fe
         is_bh = dt.weekday() < 5 and uk_holidays is not None and dt in uk_holidays
 
         ai = resolve_ini(r_row.get(a_name)) if a_name in rota_df.columns else None
@@ -2297,70 +2279,54 @@ def recompute_summary_from_rota(rota_df, summ_df, state_dict, prev_rota_df=None)
                 if mk == "AL":
                     if in_per:
                         per_al[ini] += 1
-                    if in_fy:
-                        fy_al[ini] += 1
+                    if in_ytd:
+                        ytd_al[ini] += 1
                 elif mk == "SL":
                     if in_per:
                         per_sl[ini] += 1
-                    if in_fy:
-                        fy_sl[ini] += 1
+                    if in_ytd:
+                        ytd_sl[ini] += 1
 
-    prior_a_map = {i: 0 for i in inis}
-    prior_b_map = {i: 0 for i in inis}
-    prior_n_map = {i: 0 for i in inis}
-    prior_bh_map = {i: 0 for i in inis}
     has_prev_rows = prev_rota_df is not None and not prev_rota_df.empty and "Date" in prev_rota_df.columns
     if has_prev_rows:
         _, pca, pcb, pcn = _detect_rota_cols(prev_rota_df, a_name, b_name)
         for _, prow in prev_rota_df.iterrows():
             pd_d = parse_any_date(prow.get("Date"))
-            if pd_d is None:
+            if pd_d is None or not (pd_d < ps and ys <= pd_d <= ye):
                 continue
-            if fs <= pd_d <= fe:
-                for ini in inis:
+            is_pbh = pd_d.weekday() < 5 and uk_holidays is not None and pd_d in uk_holidays
+            pai = resolve_ini(prow.get(pca)) if pca else None
+            pbi = resolve_ini(prow.get(pcb)) if pcb else None
+            pni = resolve_ini(prow.get(pcn)) if pcn else None
+            if pai in ytd_a:
+                ytd_a[pai] += 1
+                if is_pbh:
+                    ytd_bh[pai] += 1
+            if pbi in ytd_b:
+                ytd_b[pbi] += 1
+                if is_pbh:
+                    ytd_bh[pbi] += 1
+            if pni in ytd_n:
+                ytd_n[pni] += 1
+            for ini in inis:
+                if ini in prev_rota_df.columns:
                     mk = safe_ini(prow.get(ini))
                     if mk == "AL":
-                        fy_al[ini] += 1
+                        ytd_al[ini] += 1
                     elif mk == "SL":
-                        fy_sl[ini] += 1
-            if pd_d < ps and ys <= pd_d <= ye:
-                is_pbh = pd_d.weekday() < 5 and uk_holidays is not None and pd_d in uk_holidays
-                pai = resolve_ini(prow.get(pca)) if pca else None
-                pbi = resolve_ini(prow.get(pcb)) if pcb else None
-                pni = resolve_ini(prow.get(pcn)) if pcn else None
-                if pai in prior_a_map:
-                    prior_a_map[pai] += 1
-                    if is_pbh:
-                        prior_bh_map[pai] += 1
-                if pbi in prior_b_map:
-                    prior_b_map[pbi] += 1
-                    if is_pbh:
-                        prior_bh_map[pbi] += 1
-                if pni in prior_n_map:
-                    prior_n_map[pni] += 1
-        out[f"Prior YTD {a_name}"] = out["Initials"].map(prior_a_map)
-        out[f"Prior YTD {b_name}"] = out["Initials"].map(prior_b_map)
-        out["Prior YTD Nights"] = out["Initials"].map(prior_n_map)
-        out["Prior YTD BH"] = out["Initials"].map(prior_bh_map)
-
-    prior_a = out[f"Prior YTD {a_name}"] if f"Prior YTD {a_name}" in out.columns else 0
-    prior_b = out[f"Prior YTD {b_name}"] if f"Prior YTD {b_name}" in out.columns else 0
-    prior_n = out["Prior YTD Nights"] if "Prior YTD Nights" in out.columns else 0
-    prior_bh = out["Prior YTD BH"] if "Prior YTD BH" in out.columns else 0
+                        ytd_sl[ini] += 1
 
     out[f"Period {a_name}"] = out["Initials"].map(per_a)
     out[f"Period {b_name}"] = out["Initials"].map(per_b)
     out["Period Nights"] = out["Initials"].map(per_n)
-    out[f"Period Total ({a_name}+Nights)"] = out[f"Period {a_name}"] + out["Period Nights"]
-    out[f"YTD {a_name}"] = prior_a + out["Initials"].map(ytd_a)
-    out[f"YTD {b_name}"] = prior_b + out["Initials"].map(ytd_b)
-    out["YTD Nights"] = prior_n + out["Initials"].map(ytd_n)
-    out[f"YTD Total ({a_name}+Nights)"] = out[f"YTD {a_name}"] + out["YTD Nights"]
-    out["YTD BH"] = prior_bh + out["Initials"].map(ytd_bh)
-    out["Period AL (days)"] = out["Initials"].map(per_al)
-    out["Period SL (days)"] = out["Initials"].map(per_sl)
-    out["GOSH Year AL (days)"] = out["Initials"].map(fy_al)
-    out["GOSH Year SL (days)"] = out["Initials"].map(fy_sl)
+    out[f"YTD {a_name}"] = out["Initials"].map(ytd_a)
+    out[f"YTD {b_name}"] = out["Initials"].map(ytd_b)
+    out["YTD Nights"] = out["Initials"].map(ytd_n)
+    out["YTD BH"] = out["Initials"].map(ytd_bh)
+    out["Period AL"] = out["Initials"].map(per_al)
+    out["Period SL"] = out["Initials"].map(per_sl)
+    out["YTD AL"] = out["Initials"].map(ytd_al)
+    out["YTD SL"] = out["Initials"].map(ytd_sl)
     return out
 
 
@@ -2381,23 +2347,22 @@ def _with_real_dates(df):
 
 
 def _write_live_summary(ws, summary_df, rota_df, state_dict, prev_rota_df=None):
-    """Overwrite the Summary sheet's count cells with formulas that read the Rota sheet, so manual edits
-    to the rota (whether typed as Full Name or Initials) update the fairness table instantly."""
+    """Overwrite the simplified Summary sheet's count cells with live Excel formulas reading Rota,
+    Previous Period Rota, and BH_Dates so any manual edits update the fairness table instantly."""
     a_name, b_name = state_dict.get("ENGINE_A_SHIFT"), state_dict.get("ENGINE_B_SHIFT")
     ca, cb, cn = _col(rota_df, a_name), _col(rota_df, b_name), _col(rota_df, "Nights")
     ps, pe = parse_any_date(state_dict.get("PERIOD_START")), parse_any_date(state_dict.get("PERIOD_END"))
     ys, ye = parse_any_date(state_dict.get("YTD_START")), parse_any_date(state_dict.get("YTD_END"))
-    fs = parse_any_date(state_dict.get("GOSH_FY_START")) or gosh_fy_bounds(ps, pe)[0]
-    fe = parse_any_date(state_dict.get("GOSH_FY_END")) or gosh_fy_bounds(ps, pe)[1]
-    if not all([ca, cb, cn, ps, pe, ys, ye, fs, fe]):
+    if not all([ca, cb, cn, ps, pe, ys, ye]):
         return False
 
     sc = {c: get_column_letter(i + 1) for i, c in enumerate(summary_df.columns)}
-    needed = [f"Period {a_name}", f"Period {b_name}", "Period Nights", f"Period Total ({a_name}+Nights)",
-              f"YTD {a_name}", f"YTD {b_name}", "YTD Nights", f"YTD Total ({a_name}+Nights)", "YTD BH",
-              f"Prior YTD {a_name}", f"Prior YTD {b_name}", "Prior YTD Nights", "Prior YTD BH",
-              "Period AL (days)", "Period SL (days)", "GOSH Year AL (days)", "GOSH Year SL (days)", "Full Name"]
-    if any(n not in sc for n in needed):
+    count_cols = [
+        f"Period {a_name}", f"Period {b_name}", "Period Nights",
+        f"YTD {a_name}", f"YTD {b_name}", "YTD Nights", "YTD BH",
+        "Period AL", "Period SL", "YTD AL", "YTD SL",
+    ]
+    if any(n not in sc for n in count_cols + ["Full Name"]):
         return False
 
     n_rows = len(summary_df)
@@ -2408,16 +2373,14 @@ def _write_live_summary(ws, summary_df, rota_df, state_dict, prev_rota_df=None):
     plast = (len(prev_rota_df) + 1) if has_prev else 0
     prng = lambda col: f"'Previous Period Rota'!${col}$2:${col}${plast}"
 
-    # Editable date parameters, to the right of the table
+    # Editable date parameters to the right of the table
     lab_c, val_c = len(summary_df.columns) + 2, len(summary_df.columns) + 3
     vl = get_column_letter(val_c)
-    for r, (label, val) in enumerate([("Period start", ps), ("Period end", pe), ("YTD start", ys), ("YTD end", ye),
-                                      ("GOSH Year start", fs), ("GOSH Year end", fe)], start=1):
+    for r, (label, val) in enumerate([("Period start", ps), ("Period end", pe), ("YTD start", ys), ("YTD end", ye)], start=1):
         ws.cell(row=r, column=lab_c, value=label)
         cell = ws.cell(row=r, column=val_c, value=val)
         cell.number_format = "DD/MM/YYYY"
-    ws.cell(row=8, column=lab_c, value="Counts are live formulas on the Rota sheet. Edit names or initials there (or the dates above) and this table updates.")
-    ws.cell(row=9, column=lab_c, value="'Prior YTD' = shifts worked before this period (from the uploaded history).")
+    ws.cell(row=6, column=lab_c, value="Counts are live formulas on Rota, Previous Period Rota, and BH_Dates. Edit shifts, leave, or the dates above and this table updates.")
 
     def cnt(col, r, lo, hi, match_ini=True):
         base = f'COUNTIFS({rng(col)},$B{r},{dr},">="&${vl}${lo},{dr},"<="&${vl}${hi})'
@@ -2476,58 +2439,45 @@ def _write_live_summary(ws, summary_df, rota_df, state_dict, prev_rota_df=None):
         fname = safe_raw(summary_df.iloc[r - 2].get("Full Name", ""))
         match_both = bool(ini and fname and ini.upper() != fname.upper())
 
-        if has_prev and pca and pcb and pcn:
-            ws[f"{sc[f'Prior YTD {a_name}']}{r}"] = f"={pcnt(pca, r, 3, 4, match_both)}"
-            ws[f"{sc[f'Prior YTD {b_name}']}{r}"] = f"={pcnt(pcb, r, 3, 4, match_both)}"
-            ws[f"{sc['Prior YTD Nights']}{r}"] = f"={pcnt(pcn, r, 3, 4, match_both)}"
-            if bh_dates:
-                pbh_f = (
-                    f'COUNTIFS({bh_cr},$B{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},"<"&${vl}$1)'
-                    f'+COUNTIFS({bh_dr_b},$B{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},"<"&${vl}$1)'
-                )
-                if match_both:
-                    pbh_f += (
-                        f'+COUNTIFS({bh_cr},$A{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},"<"&${vl}$1)'
-                        f'+COUNTIFS({bh_dr_b},$A{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},"<"&${vl}$1)'
-                    )
-                ws[f"{sc['Prior YTD BH']}{r}"] = f"={pbh_f}"
-
         ws[f"{sc[f'Period {a_name}']}{r}"] = f"={cnt(ca, r, 1, 2, match_both)}"
         ws[f"{sc[f'Period {b_name}']}{r}"] = f"={cnt(cb, r, 1, 2, match_both)}"
         ws[f"{sc['Period Nights']}{r}"] = f"={cnt(cn, r, 1, 2, match_both)}"
-        ws[f"{sc[f'Period Total ({a_name}+Nights)']}{r}"] = f"={sc[f'Period {a_name}']}{r}+{sc['Period Nights']}{r}"
-        ws[f"{sc[f'YTD {a_name}']}{r}"] = f"={sc[f'Prior YTD {a_name}']}{r}+{cnt(ca, r, 3, 4, match_both)}"
-        ws[f"{sc[f'YTD {b_name}']}{r}"] = f"={sc[f'Prior YTD {b_name}']}{r}+{cnt(cb, r, 3, 4, match_both)}"
-        ws[f"{sc['YTD Nights']}{r}"] = f"={sc['Prior YTD Nights']}{r}+{cnt(cn, r, 3, 4, match_both)}"
-        ws[f"{sc[f'YTD Total ({a_name}+Nights)']}{r}"] = f"={sc[f'YTD {a_name}']}{r}+{sc['YTD Nights']}{r}"
+
+        ya_f = cnt(ca, r, 3, 4, match_both) + (f"+{pcnt(pca, r, 3, 4, match_both)}" if (has_prev and pca) else "")
+        yb_f = cnt(cb, r, 3, 4, match_both) + (f"+{pcnt(pcb, r, 3, 4, match_both)}" if (has_prev and pcb) else "")
+        yn_f = cnt(cn, r, 3, 4, match_both) + (f"+{pcnt(pcn, r, 3, 4, match_both)}" if (has_prev and pcn) else "")
+        ws[f"{sc[f'YTD {a_name}']}{r}"] = f"={ya_f}"
+        ws[f"{sc[f'YTD {b_name}']}{r}"] = f"={yb_f}"
+        ws[f"{sc['YTD Nights']}{r}"] = f"={yn_f}"
+
         if bh_dates:
             bh_f = (
-                f'COUNTIFS({bh_cr},$B{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},">="&${vl}$1)'
-                f'+COUNTIFS({bh_dr_b},$B{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},">="&${vl}$1)'
+                f'COUNTIFS({bh_cr},$B{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4)'
+                f'+COUNTIFS({bh_dr_b},$B{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4)'
             )
             if match_both:
                 bh_f += (
-                    f'+COUNTIFS({bh_cr},$A{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},">="&${vl}$1)'
-                    f'+COUNTIFS({bh_dr_b},$A{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4,{bh_dr},">="&${vl}$1)'
+                    f'+COUNTIFS({bh_cr},$A{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4)'
+                    f'+COUNTIFS({bh_dr_b},$A{r},{bh_dr},">="&${vl}$3,{bh_dr},"<="&${vl}$4)'
                 )
-            ws[f"{sc['YTD BH']}{r}"] = f"={sc['Prior YTD BH']}{r}+{bh_f}"
+            ws[f"{sc['YTD BH']}{r}"] = f"={bh_f}"
         else:
-            ws[f"{sc['YTD BH']}{r}"] = f"={sc['Prior YTD BH']}{r}"
+            ws[f"{sc['YTD BH']}{r}"] = 0
 
         l_col = _col(rota_df, ini)  # this person's leave-marker column on the Rota sheet
         p_col = _col(prev_rota_df, ini) if has_prev else None
         if l_col:
             for kind in ("AL", "SL"):
                 lr = rng(l_col)
-                ws[f"{sc[f'Period {kind} (days)']}{r}"] = f'=COUNTIFS({lr},"{kind}",{dr},">="&${vl}$1,{dr},"<="&${vl}$2)'
-                fy_formula = f'COUNTIFS({lr},"{kind}",{dr},">="&${vl}$5,{dr},"<="&${vl}$6)'
+                ws[f"{sc[f'Period {kind}']}{r}"] = f'=COUNTIFS({lr},"{kind}",{dr},">="&${vl}$1,{dr},"<="&${vl}$2)'
+                ytd_l_f = f'COUNTIFS({lr},"{kind}",{dr},">="&${vl}$3,{dr},"<="&${vl}$4)'
                 if p_col:
-                    fy_formula += f'+COUNTIFS({prng(p_col)},"{kind}",{prng("A")},">="&${vl}$5,{prng("A")},"<="&${vl}$6)'
-                ws[f"{sc[f'GOSH Year {kind} (days)']}{r}"] = f"={fy_formula}"
+                    ytd_l_f += f'+COUNTIFS({prng(p_col)},"{kind}",{pdr},">="&${vl}$3,{pdr},"<="&${vl}$4,{pdr},"<"&${vl}$1)'
+                ws[f"{sc[f'YTD {kind}']}{r}"] = f"={ytd_l_f}"
 
     tot = n_rows + 2
     ws[f"A{tot}"] = "TOTAL"
-    for name in needed[:-1]:
+    for name in count_cols:
         ws[f"{sc[name]}{tot}"] = f"=SUM({sc[name]}2:{sc[name]}{n_rows + 1})"
     return True
 
@@ -2579,7 +2529,7 @@ def export_master_excel(config_shifts, config_staff, rota_df, summary_df, state_
             for i, col_cells in enumerate(ws.columns, 1):
                 head = ws.cell(row=1, column=i).value
                 vals = [len(str(cell.value)) if not (isinstance(cell.value, str) and cell.value.startswith("=")) else 8
-                        for cell in col_cells if cell.value is not None and not (s_name == "Summary" and cell.row in (8, 9))]
+                        for cell in col_cells if cell.value is not None and not (s_name == "Summary" and cell.row == 6)]
                 ws.column_dimensions[get_column_letter(i)].width = min(60, max(vals + [len(str(head)) if head else 5]) + 2)
                 for cell in col_cells:
                     cell.alignment = align_left
@@ -3000,9 +2950,9 @@ def main():
             def render_rota_results_fragment():
                 base_rota, base_summ, state, res_e, prev_rota_df, warns, res_shifts, res_staff, res_fte_hist = ss.rota_result
                 if prev_rota_df is not None and not prev_rota_df.empty:
-                    st.info(f"Previous Period Rota loaded: **{prev_rota_df['Date'].iloc[0]}** to **{prev_rota_df['Date'].iloc[-1]}** ({len(prev_rota_df)} days) — carried into the **Previous Period Rota** tab (last 12 months visible), **BH_Dates**, **Prior YTD**, and rest-gap checks.")
+                    st.info(f"Previous Period Rota loaded: **{prev_rota_df['Date'].iloc[0]}** to **{prev_rota_df['Date'].iloc[-1]}** ({len(prev_rota_df)} days) — carried into the **Previous Period Rota** tab (last 12 months visible), **BH_Dates**, **YTD** counts, and rest-gap checks.")
                 else:
-                    st.warning("No previous rota history before the start date was found in the uploaded file — the **Previous Period Rota** tab and **Prior YTD** counts will be empty. Upload a Master Excel or Legacy Previous Rota containing earlier dates to include prior shifts, BH history, and handover rest gaps.")
+                    st.warning("No previous rota history before the start date was found in the uploaded file — the **Previous Period Rota** tab will be omitted and **YTD** counts will include only the new period. Upload a Master Excel or Legacy Previous Rota containing earlier dates to include prior shifts, BH history, and handover rest gaps.")
                 for w in warns:
                     st.warning(w)
 
