@@ -13,11 +13,12 @@ Engines (ported unchanged in logic from the V1 final baseline):
   * Nights                         -> inherited from A/B by weekday + BH week
 Any additional shifts are shown as columns but are not auto-filled yet.
 """
+import difflib
 import io
 import math
 import random
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import streamlit as st
@@ -172,7 +173,22 @@ def match_name(val, consultants):
             return ini
         if any(vw in f_words for vw in v_words):
             return ini
-    return None
+    # Safe typo fallback for legacy sheets (e.g. "Srivasta" -> "Srivatsa", "Sychot" -> "Szychot")
+    best_ini, best_ratio = None, 0.0
+    for c in consultants:
+        ini = safe_ini(c.get('Initials'))
+        if not ini:
+            continue
+        fname = str(c.get('Full Name', '')).strip().upper()
+        f_words = [w for w in fname.replace(".", " ").split() if len(w) >= 5]
+        for vw in v_words:
+            if len(vw) < 5:
+                continue
+            for fw in f_words:
+                ratio = difflib.SequenceMatcher(None, vw, fw).ratio()
+                if ratio > best_ratio:
+                    best_ratio, best_ini = ratio, ini
+    return best_ini if best_ratio >= 0.85 else None
 
 
 def get_bh_group(d):
@@ -189,17 +205,19 @@ def get_bh_group(d):
 
 
 def parse_any_date(d_val):
-    if d_val is None:
+    if d_val is None or isinstance(d_val, (int, float, bool)):
         return None
     try:
         if pd.isna(d_val):
             return None
     except (TypeError, ValueError):
         pass
+    if isinstance(d_val, datetime):
+        return d_val.date()
+    if isinstance(d_val, date):
+        return d_val
     if isinstance(d_val, str):
         ts = pd.to_datetime(d_val, dayfirst=True, errors='coerce')
-    elif isinstance(d_val, datetime):
-        return d_val.date()
     else:
         ts = pd.to_datetime(d_val, errors='coerce')
     return None if pd.isna(ts) else ts.date()
@@ -590,10 +608,44 @@ def empty_memory():
             "leave_df": pd.DataFrame(), "last_b_week": {}, "period_end": None, "warnings": []}
 
 
+def _is_date_like_val(v):
+    if v is None or isinstance(v, (int, float, bool)):
+        return False
+    if isinstance(v, (datetime, date, pd.Timestamp)):
+        return not pd.isna(v)
+    s = str(v).strip()
+    if not s or len(s) < 6 or not any(ch.isdigit() for ch in s):
+        return False
+    return parse_any_date(s) is not None
+
+
+def _find_date_col(df, require_dates=False):
+    cols = list(df.columns)
+    if not cols:
+        return None
+    up = {c: str(c).strip().upper() for c in cols}
+    named = [c for c in cols if "DATE" in up[c]]
+    for c in named:
+        sample = df[c].dropna().head(60)
+        if any(_is_date_like_val(v) for v in sample):
+            return c
+    best_col, best_hits = None, 0
+    for c in cols[:12]:
+        sample = df[c].dropna().head(60)
+        hits = sum(1 for v in sample if _is_date_like_val(v))
+        if hits > best_hits:
+            best_col, best_hits = c, hits
+    if best_col is not None and best_hits >= 2:
+        return best_col
+    if require_dates:
+        return None
+    return named[0] if named else cols[0]
+
+
 def _detect_rota_cols(df, a_name, b_name):
     cols = list(df.columns)
     up = {c: str(c).strip().upper() for c in cols}
-    date_col = next((c for c in cols if "DATE" in up[c]), cols[0])
+    date_col = _find_date_col(df)
 
     def find(exact, tests):
         for c in cols:
@@ -634,8 +686,8 @@ def parse_previous_rota(uploaded_file, consultants, sel_s, ytd_s, ytd_e, a_name=
             for sn in xls.sheet_names:
                 if sn.strip().upper() in NON_ROTA_SHEETS:
                     continue
-                df_test = pd.read_excel(xls, sheet_name=sn, nrows=5)
-                if any("DATE" in str(c).strip().upper() for c in df_test.columns):
+                df_test = pd.read_excel(xls, sheet_name=sn, nrows=15)
+                if any("DATE" in str(c).strip().upper() for c in df_test.columns) or _find_date_col(df_test, require_dates=True) is not None:
                     sheets = [sn]
                     break
             if not sheets:
@@ -2918,11 +2970,12 @@ def main():
         df_l = pd.DataFrame()
         if leave_f:
             try:
-                df_l = pd.read_excel(leave_f)
+                df_l = pd.read_excel(io.BytesIO(leave_f.getvalue()))
+                d_col = _find_date_col(df_l)
+                d_col_up = str(d_col).strip().upper()
                 df_l.columns = [str(c).strip().upper() for c in df_l.columns]
-                d_col = next((c for c in df_l.columns if "DATE" in c), df_l.columns[1] if len(df_l.columns) > 1 else df_l.columns[0])
-                df_l[d_col] = pd.to_datetime(df_l[d_col], dayfirst=True, errors="coerce").dt.normalize()
-                df_l = df_l.dropna(subset=[d_col]).set_index(d_col)
+                df_l[d_col_up] = pd.to_datetime(df_l[d_col_up], dayfirst=True, errors="coerce").dt.normalize()
+                df_l = df_l.dropna(subset=[d_col_up]).set_index(d_col_up)
                 df_l = df_l[~df_l.index.duplicated(keep="last")]
             except Exception as e:
                 st.error(f"Error loading leave file: {e}")
