@@ -51,16 +51,17 @@ GROUP_PAIRING_OPTIONS = ["Different Group Ideally", "Same Group Allowed"]
 STAFF_NIGHTS_OPTIONS = ["Yes", "Separate Nights Only", "No"]
 STRICT_MARKER_OPTIONS = ["AL", "SL", "OFF", "NO", "SICK", "DIL"]
 DEFAULT_STRICT_MARKERS = "AL,SL,OFF,NO,SICK"
+RESPECT_SCOPE_OPTIONS = ["Entire Block", "Day Only"]
 SHIFT_COLS = [
     "Parallel Consultants", "Shift Name", "Type", "Start Day", "Min Rest Weeks",
-    "Flexible Rest", "Allow After Other Rota", "Strictly Respect",
+    "Flexible Rest", "Allow After Other Rota", "Strictly Respect", "Respect Scope",
     "Nights Covered", "Flip Nights on BH", "Group Pairing",
     "Monday Off After Weekend", "Allow Dual Cover",
     "Nights Mode", "B Consultant Role",
 ]
 EXPORT_SHIFT_COLS = [
     "Parallel Consultants", "Shift Name", "Type", "Start Day", "Min Rest Weeks",
-    "Flexible Rest", "Allow After Other Rota", "Strictly Respect",
+    "Flexible Rest", "Allow After Other Rota", "Strictly Respect", "Respect Scope",
     "Nights Covered", "Flip Nights on BH", "Group Pairing",
     "Monday Off After Weekend", "Allow Dual Cover",
 ]
@@ -84,14 +85,14 @@ NON_ROTA_SHEETS = {"CONFIG_SHIFTS", "CONFIG_STAFF", "CONFIG_FTE_HISTORY", "BH_DA
 DEFAULT_SHIFTS = [
     {
         "Shift Name": "Consultant A", "Type": "7-Day Continuous", "Start Day": "Friday", "Min Rest Weeks": 3,
-        "Flexible Rest": True, "Allow After Other Rota": False, "Strictly Respect": DEFAULT_STRICT_MARKERS,
+        "Flexible Rest": True, "Allow After Other Rota": False, "Strictly Respect": DEFAULT_STRICT_MARKERS, "Respect Scope": "Entire Block",
         "Parallel Consultants": 2, "Nights Mode": "Alternating Consultants", "Nights Covered": "Tue,Thu,Fri,Sat,Sun",
         "Flip Nights on BH": True, "B Consultant Role": "Second Parallel Rota + Nights",
         "Group Pairing": "Different Group Ideally", "Allow Dual Cover": False, "Monday Off After Weekend": False,
     },
     {
         "Shift Name": "Consultant B", "Type": "5-Day Weekday", "Start Day": "Monday", "Min Rest Weeks": 3,
-        "Flexible Rest": True, "Allow After Other Rota": False, "Strictly Respect": DEFAULT_STRICT_MARKERS,
+        "Flexible Rest": True, "Allow After Other Rota": False, "Strictly Respect": DEFAULT_STRICT_MARKERS, "Respect Scope": "Day Only",
         "Parallel Consultants": 2, "Nights Mode": "Alternating Consultants", "Nights Covered": "Mon,Wed",
         "Flip Nights on BH": True, "B Consultant Role": "Second Parallel Rota + Nights",
         "Group Pairing": "Different Group Ideally", "Allow Dual Cover": False, "Monday Off After Weekend": False,
@@ -349,6 +350,7 @@ def clean_shifts(df_shifts):
         ("Flexible Rest", True),
         ("Allow After Other Rota", False),
         ("Strictly Respect", DEFAULT_STRICT_MARKERS),
+        ("Respect Scope", ""),
         ("Nights Covered", None),
         ("Flip Nights on BH", True),
         ("Group Pairing", "Different Group Ideally"),
@@ -369,6 +371,18 @@ def clean_shifts(df_shifts):
     df["Flexible Rest"] = [safe_bool(v, True) for v in df["Flexible Rest"]]
     df["Allow After Other Rota"] = [safe_bool(v, False) for v in df["Allow After Other Rota"]]
     df["Strictly Respect"] = [from_marker_tags(v, empty_str="None") for v in df["Strictly Respect"]]
+    scopes = []
+    for _, row in df.iterrows():
+        raw_sc = safe_raw(row.get("Respect Scope"))
+        if raw_sc in RESPECT_SCOPE_OPTIONS:
+            scopes.append(raw_sc)
+        elif raw_sc.upper() in ("DAY ONLY", "ONE DAY ONLY", "SINGLE DAY", "DAY"):
+            scopes.append("Day Only")
+        elif raw_sc.upper() in ("ENTIRE BLOCK", "ENTIRE WEEK", "FULL BLOCK", "BLOCK"):
+            scopes.append("Entire Block")
+        else:
+            scopes.append("Day Only" if row["Type"] in ("5-Day Weekday", "Nights Only") else "Entire Block")
+    df["Respect Scope"] = scopes
     df["Parallel Consultants"] = pd.to_numeric(df["Parallel Consultants"], errors="coerce").fillna(2).clip(1, 3).astype(int)
     df["Nights Mode"] = df["Nights Mode"].apply(lambda v: safe_raw(v) if safe_raw(v) in NIGHTS_MODES else "Alternating Consultants")
     nights_cov = []
@@ -750,6 +764,10 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
 
     a_strict = set(parse_strict_markers(scfg.get("a_strict_markers"), ["AL", "SL", "OFF", "NO", "SICK"]))
     b_strict = set(parse_strict_markers(scfg.get("b_strict_markers"), ["AL", "SL", "OFF", "NO", "SICK"]))
+    a_respect_scope = scfg.get("a_respect_scope", "Entire Block")
+    b_respect_scope = scfg.get("b_respect_scope", "Day Only")
+    a_block_strict = (a_respect_scope != "Day Only")
+    b_block_strict = (b_respect_scope == "Entire Block")
     a_flex_rest = bool(scfg.get("a_flex_rest", True))
     b_flex_rest = bool(scfg.get("b_flex_rest", True))
     a_min_rest_weeks = int(scfg.get("a_min_rest_weeks", max(0, a_min_gap_days // 7)))
@@ -1009,14 +1027,23 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
 
     week_base_candidates, week_block_counts = {}, {}
     for f in c_fs:
-        # HARD FILTER: never assign someone to an A-block if they have ANY strictly-respected marker
-        # (e.g. AL, SL, OFF, NO, SICK — or DIL if ticked) on any day of that block they would cover.
-        cands_ok = [
-            c for c in active_initials
-            if can_a(c, f)
-            and c not in temp[f]['req_docs']
-            and count_strict_a_in_week(f, c) == 0
-        ]
+        # When Respect Scope is 'Entire Block': hard-exclude anyone with ANY strictly-respected marker in that block.
+        # When Respect Scope is 'Day Only': allow them for the block if they have unblocked days; ONLY the specific blocked day(s) are swapped in the daily loop.
+        unc_days = temp[f]['uncovered_days']
+        if a_block_strict:
+            cands_ok = [
+                c for c in active_initials
+                if can_a(c, f)
+                and c not in temp[f]['req_docs']
+                and count_strict_a_in_week(f, c) == 0
+            ]
+        else:
+            cands_ok = [
+                c for c in active_initials
+                if can_a(c, f)
+                and c not in temp[f]['req_docs']
+                and (len(unc_days) == 0 or count_strict_a_in_week(f, c) < len(unc_days))
+            ]
         week_base_candidates[f] = cands_ok
         week_block_counts[f] = len(active_initials) - len(cands_ok)
 
@@ -1420,21 +1447,37 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
                 cur_a = "LOCUM_ACADEMIC" if any(locum_dict.get(anc + timedelta(days=o)) for o in range(7)) else cycle_a_schedule.get(anc, "UNCOVERED")
 
             if b_active and not b_weekend_only and b_role != "Just Nights" and (wd == b_start_wd or cur_b is None or cur_b == "UNCOVERED"):
+                b_non_dil_strict = b_strict - {"DIL"}
+                b_active_wdays = [w_start + timedelta(days=i) for i in range(5) if not (uk_holidays is not None and (w_start + timedelta(days=i)) in uk_holidays)]
+
+                def b_week_blocked_days(c_ini):
+                    return sum(1 for d_w in b_active_wdays if get_eff_marker(d_w, c_ini) in b_strict)
+
+                def b_week_non_dil_blocked(c_ini):
+                    return sum(1 for d_w in b_active_wdays if get_eff_marker(d_w, c_ini) in b_non_dil_strict)
+
+                def b_week_eligible(c_ini):
+                    if b_block_strict:
+                        return b_week_blocked_days(c_ini) == 0
+                    # Day Only: routine 1-day DIL never disqualifies the week (only that 1 day is swapped);
+                    # non-DIL leave (< 3 days) also allows covering the other days of the week.
+                    return b_week_non_dil_blocked(c_ini) < 3 and b_week_blocked_days(c_ini) < max(1, len(b_active_wdays))
+
                 # Multi-week continuation check when Preferred Weeks in a Row > 1
                 cont_ok, _, _ = b_rest_status(cur_b, curr_d, continuing_run_len=b_consec_weeks) if cur_b in active_initials else (False, 2, 0)
                 if (wd == b_start_wd and cur_b in active_initials and b_consec_weeks < pref_weeks_map.get(cur_b, 1)
                         and cont_ok
                         and (allow_dual_cover or cur_b != cur_a) and can_b(cur_b, curr_d)
-                        and sum(1 for i in range(5) if get_eff_marker(w_start + timedelta(days=i), cur_b) in b_strict) < 3):
+                        and b_week_eligible(cur_b)):
                     b_consec_weeks += 1
                 else:
                     avail_week = [
                         c for c in active_initials
                         if (allow_dual_cover or c != cur_a) and can_b(c, curr_d)
                         and b_rest_status(c, curr_d)[0]
-                        and sum(1 for i in range(5) if get_eff_marker(w_start + timedelta(days=i), c) in b_strict) < 3
+                        and b_week_eligible(c)
                     ]
-                    if not avail_week:
+                    if not avail_week and not b_block_strict:
                         avail_week = [
                             c for c in active_initials
                             if (allow_dual_cover or c != cur_a) and can_b(c, curr_d)
@@ -1449,7 +1492,8 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
                             fot = get_fairness_over_target(x)
                             is_runaway = 1 if fot >= 3.0 else 0
                             monday_guard = 1 if fot >= 1.5 else 0
-                            strict_in_week = sum(1 for i in range(5) if get_eff_marker(w_start + timedelta(days=i), x) in b_strict)
+                            # In Day Only mode, DIL does not penalize weekly selection (only that 1 day is skipped)
+                            strict_in_week = b_week_blocked_days(x) if b_block_strict else b_week_non_dil_blocked(x)
                             g_pen = group_penalty(cur_a, x)
                             dual_pen = 1 if x == cur_a else 0
                             # MASTER B-WEEK TUPLE: strict rest flex and cross-rota back-to-back come first (only overridden if only option)
@@ -1550,7 +1594,7 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
                                 and b_rest_status(c, curr_d)[0]
                                 and all(get_eff_marker(curr_d + timedelta(days=o), c) not in b_day_block for o in range(span))
                             ]
-                            if not avail_wknd:
+                            if not avail_wknd and not b_block_strict:
                                 avail_wknd = [
                                     c for c in active_initials
                                     if (allow_dual_cover or c != da_i) and can_b(c, curr_d)
@@ -1595,6 +1639,11 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
                             if (allow_dual_cover or i != da_i) and can_b(i, curr_d)
                             and not is_monday_off_after_wknd(i, curr_d)
                             and get_eff_marker(curr_d, i) not in b_day_block
+                            and (not b_block_strict or not any(
+                                get_eff_marker(w_start + timedelta(days=o), i) in b_strict
+                                for o in range(5)
+                                if not (uk_holidays is not None and (w_start + timedelta(days=o)) in uk_holidays)
+                            ))
                             and b_rest_status(i, curr_d)[0]
                         ]
                         if avail:
@@ -1724,6 +1773,8 @@ def _schedule_extra_shift(ex_cfg, consultants, leave_df, sel_s, sel_e, fte_hist_
     flex_rest = safe_bool(ex_cfg.get("Flexible Rest", True), True)
     allow_after_other = safe_bool(ex_cfg.get("Allow After Other Rota", False), False)
     ex_strict = set(parse_strict_markers(ex_cfg.get("Strictly Respect"), ["AL", "SL", "OFF", "NO", "SICK"]))
+    ex_respect_scope = ex_cfg.get("Respect Scope", "Day Only" if ex_type in ("5-Day Weekday", "Nights Only") else "Entire Block")
+    ex_block_strict = (ex_respect_scope == "Entire Block")
     ex_day_block = ex_strict | {"REQ"}
     allow_dual = safe_bool(ex_cfg.get("Allow Dual Cover", False), False)
     ex_nights = parse_weekdays(ex_cfg.get("Nights Covered", "None"), []) if ex_cfg.get("Nights Mode") != "None" else []
@@ -1819,6 +1870,21 @@ def _schedule_extra_shift(ex_cfg, consultants, leave_df, sel_s, sel_e, fte_hist_
         before_other = any((d_date + timedelta(days=k)) in od for k in range(0, span + 6))
         return 1 if (after_other or before_other) else 0
 
+    def ex_block_active_days(start_d):
+        span = 2 if ex_type == "2-Day Weekend" else (5 if ex_type == "5-Day Weekday" else 7)
+        days = []
+        for o in range(span):
+            dd = start_d + timedelta(days=o)
+            if dd > e_d:
+                break
+            w = dd.weekday()
+            if ex_type == "2-Day Weekend" and w < 5:
+                continue
+            if ex_type == "5-Day Weekday" and (w >= 5 or (uk_holidays is not None and dd in uk_holidays)):
+                continue
+            days.append(dd)
+        return days
+
     cur_c = None
     d = s_d
     while d <= e_d:
@@ -1826,13 +1892,15 @@ def _schedule_extra_shift(ex_cfg, consultants, leave_df, sel_s, sel_e, fte_hist_
         active_today = (wd >= 5) if ex_type == "2-Day Weekend" else ((wd < 5 and not (uk_holidays is not None and d in uk_holidays)) if ex_type == "5-Day Weekday" else True)
         if active_today:
             is_block_start = (wd == 5) if ex_type == "2-Day Weekend" else (wd == start_wd)
-            if is_block_start or not cur_c or get_mk(d, cur_c) in ex_day_block or (not allow_dual and cur_c in busy_by_date.get(d, set())):
+            day_doc = cur_c
+            if is_block_start or not cur_c:
+                blk_days = ex_block_active_days(d)
                 cands = [
                     i for i in active_initials
                     if (on_service.get(i) is None or d >= on_service.get(i))
                     and fte_ex(i, d) > 0.0
                     and (ex_type != "5-Day Weekday" or weekdays_map.get(i, True))
-                    and get_mk(d, i) not in ex_day_block
+                    and (all(get_mk(bd, i) not in ex_day_block for bd in blk_days) if ex_block_strict else (get_mk(d, i) not in ex_day_block))
                     and (allow_dual or i not in busy_by_date.get(d, set()))
                     and ex_rest_status(i, d)[0]
                 ]
@@ -1848,14 +1916,41 @@ def _schedule_extra_shift(ex_cfg, consultants, leave_df, sel_s, sel_e, fte_hist_
                             sim_counts[x] / max(0.1, fte_ex(x, d)),
                         )
                     cur_c = min(cands, key=ex_score)
+                    day_doc = cur_c
                 else:
                     cur_c = None
-            if cur_c:
-                assignments[d] = name_map.get(cur_c, cur_c)
-                sim_counts[cur_c] += 1.0
-                ex_weeks_worked[cur_c].add(ex_week_anchor(d))
+                    day_doc = None
+            elif get_mk(d, cur_c) in ex_day_block or (not allow_dual and cur_c in busy_by_date.get(d, set())):
+                # Day Only swap: replace ONLY today while keeping cur_c for the rest of the block
+                cands_day = [
+                    i for i in active_initials
+                    if (on_service.get(i) is None or d >= on_service.get(i))
+                    and fte_ex(i, d) > 0.0
+                    and (ex_type != "5-Day Weekday" or weekdays_map.get(i, True))
+                    and get_mk(d, i) not in ex_day_block
+                    and (allow_dual or i not in busy_by_date.get(d, set()))
+                    and ex_rest_status(i, d)[0]
+                ]
+                if cands_day:
+                    def ex_day_score(x):
+                        _, r_flex, r_diff = ex_rest_status(x, d)
+                        r_depth = -r_diff if r_flex > 0 else 0
+                        return (
+                            1 if x in busy_by_date.get(d, set()) else 0,
+                            r_flex,
+                            r_depth,
+                            ex_cross_pen(x, d),
+                            sim_counts[x] / max(0.1, fte_ex(x, d)),
+                        )
+                    day_doc = min(cands_day, key=ex_day_score)
+                else:
+                    day_doc = None
+            if day_doc:
+                assignments[d] = name_map.get(day_doc, day_doc)
+                sim_counts[day_doc] += 1.0
+                ex_weeks_worked[day_doc].add(ex_week_anchor(d))
                 if wd >= 5:
-                    weekend_workers[d].add(cur_c)
+                    weekend_workers[d].add(day_doc)
             else:
                 assignments[d] = "UNCOVERED"
         d += timedelta(days=1)
@@ -1947,6 +2042,8 @@ def run_rota_v2(leave_df, staff_df, shifts_df, sel_s, sel_e, ytd_s, ytd_e, locum
         "weekend_workers_by_date": pre_weekend_workers,
         "a_strict_markers": a_cfg.get("Strictly Respect", DEFAULT_STRICT_MARKERS),
         "b_strict_markers": b_cfg.get("Strictly Respect", DEFAULT_STRICT_MARKERS),
+        "a_respect_scope": a_cfg.get("Respect Scope", "Entire Block"),
+        "b_respect_scope": b_cfg.get("Respect Scope", "Day Only"),
         "a_flex_rest": safe_bool(a_cfg.get("Flexible Rest", True), True),
         "b_flex_rest": safe_bool(b_cfg.get("Flexible Rest", True), True),
         "a_min_rest_weeks": max(0, int(a_cfg.get("Min Rest Weeks", 3))),
@@ -2530,7 +2627,7 @@ def main():
         # Keep the number of visible shift rows synced with sel_parallel_n (1, 2, or 3)
         default_third_shift = {
             "Shift Name": "Consultant C", "Type": "2-Day Weekend", "Start Day": "Saturday", "Min Rest Weeks": 2,
-            "Flexible Rest": True, "Allow After Other Rota": False, "Strictly Respect": DEFAULT_STRICT_MARKERS,
+            "Flexible Rest": True, "Allow After Other Rota": False, "Strictly Respect": DEFAULT_STRICT_MARKERS, "Respect Scope": "Entire Block",
             "Parallel Consultants": 3, "Nights Mode": "Alternating Consultants", "Nights Covered": "Sat,Sun",
             "Flip Nights on BH": sel_flip_bh, "B Consultant Role": "Independent Parallel Rota",
             "Group Pairing": sel_group_pair, "Allow Dual Cover": sel_dual, "Monday Off After Weekend": sel_mon_off,
@@ -2557,11 +2654,15 @@ def main():
         rows_sh = [dict(r) for r in ss.shift_rows_cache[:sel_parallel_n]]
 
         ui_shifts_df = pd.DataFrame(rows_sh)[
-            ["Shift Name", "Type", "Start Day", "Min Rest Weeks", "Flexible Rest", "Allow After Other Rota", "Strictly Respect", "Nights Covered"]
+            ["Shift Name", "Type", "Start Day", "Min Rest Weeks", "Flexible Rest", "Allow After Other Rota", "Strictly Respect", "Respect Scope", "Nights Covered"]
         ].copy()
         ui_shifts_df["Flexible Rest"] = [safe_bool(v, True) for v in ui_shifts_df["Flexible Rest"]]
         ui_shifts_df["Allow After Other Rota"] = [safe_bool(v, False) for v in ui_shifts_df["Allow After Other Rota"]]
         ui_shifts_df["Strictly Respect"] = [to_marker_tags(v) for v in ui_shifts_df["Strictly Respect"]]
+        ui_shifts_df["Respect Scope"] = [
+            safe_raw(v) if safe_raw(v) in RESPECT_SCOPE_OPTIONS else ("Day Only" if t in ("5-Day Weekday", "Nights Only") else "Entire Block")
+            for v, t in zip(ui_shifts_df["Respect Scope"], ui_shifts_df["Type"])
+        ]
         ui_shifts_df["Nights Covered"] = [to_day_tags(v) for v in ui_shifts_df["Nights Covered"]]
 
         edited_shifts_ui = st.data_editor(
@@ -2585,6 +2686,12 @@ def main():
                     "Strictly Respect ▾",
                     options=STRICT_MARKER_OPTIONS,
                     help="Tick every leave/request marker that this rota MUST absolutely respect (hard block). Default: AL, SL, OFF, NO, SICK ticked; DIL unticked.",
+                ),
+                "Respect Scope": st.column_config.SelectboxColumn(
+                    "Respect Scope ▾",
+                    options=RESPECT_SCOPE_OPTIONS,
+                    required=True,
+                    help="'Entire Block' = any ticked marker blocks the consultant for the whole block/week · 'Day Only' = keeps the consultant off ONLY on that specific day (e.g. DIL on Consultant B) while letting them cover the rest of the week.",
                 ),
                 "Nights Covered": st.column_config.MultiselectColumn(
                     "Nights Covered (Tick Days) ▾",
