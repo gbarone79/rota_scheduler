@@ -1214,12 +1214,18 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
 
         bh_pen = len(local_bh_groups[cand]) if week_has_bh(f) else 0
         fairness_over_target_a = local_a_units[cand]
+        block_cost = (5.0 if a_weekdays_only else 7.0) / max(0.1, fte_a_at(cand, f))
+        new_surplus = fairness_over_target_a + block_cost
+        # Guard: never let BH / leave-return tie-breakers push someone an extra full week OVER their FTE fair share
+        # while another eligible consultant is still under target.
+        half_blk = 2.5 if a_weekdays_only else 3.5
+        over_target_wks = 0 if new_surplus <= half_blk else int(math.ceil((new_surplus - half_blk) / max(1.0, block_cost)))
 
         last_a_overall = max([w for w in prev_weeks if w < f], default=datetime.min.date()) if prev_weeks else datetime.min.date()
         absolute_rest_days = -(f - last_a_overall).days if last_a_overall != datetime.min.date() else -9999
 
         # MASTER A-TUPLE
-        return (gap_tier, cross_pen, leave_in_week_pen, future_pressure, return_skip_pen, leave_return_tier, sacrifice_bonus,
+        return (gap_tier, cross_pen, leave_in_week_pen, future_pressure, over_target_wks, return_skip_pen, leave_return_tier, sacrifice_bonus,
                 bh_pen, math.floor(fairness_over_target_a), absolute_rest_days, master_order.get(cand, 9999))
 
     def solve_a_weeks(min_gap_days):
@@ -1322,12 +1328,109 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
             g_try -= 7
 
     solved_a = None
+    used_a_gap = gap_ladder[-1]
     for g_try in gap_ladder:
         solved_a = solve_a_weeks(g_try)
         if solved_a is not None:
+            used_a_gap = g_try
             break
     if solved_a is None:
         solved_a = solve_a_weeks_partial(gap_ladder[-1])
+
+    # Post-solve 2-opt polish (only for 1-week blocks): strictly preserves leave, rest gap (used_a_gap),
+    # and cross-rota rules while:
+    # (1) equalizing Consultant A day totals if any consultant ended >= 1 week ahead of another, and
+    # (2) swapping BH weeks with non-BH weeks so nobody gets doubled-up Bank Holidays when a 0-BH swap is legal.
+    if solved_a and not has_multi_week_pref:
+        locked_weeks = {f for f in c_fs if temp[f]['locked'] or temp[f]['req_docs']}
+        swappable = [f for f in sorted(solved_a) if f not in locked_weeks]
+        blk_days_val = 5.0 if a_weekdays_only else 7.0
+
+        def _weeks_for(doc, exclude_f=None):
+            wks = list(prior_a_weeks.get(doc, []))
+            for wf, wd_doc in solved_a.items():
+                if wf != exclude_f and wd_doc == doc:
+                    wks.append(wf)
+            for wf in c_fs:
+                if wf != exclude_f and doc in temp[wf]['req_docs'] and wf not in wks:
+                    wks.append(wf)
+            return wks
+
+        def _unit_load(doc):
+            u = sim_a_units.get(doc, 0.0)
+            for wf in c_fs:
+                if doc in temp[wf]['req_docs']:
+                    u += max(1, temp[wf]['req_docs'][doc]) / max(0.1, fte_a_at(doc, wf))
+            for wf, wd_doc in solved_a.items():
+                if wf not in locked_weeks and wd_doc == doc:
+                    u += blk_days_val / max(0.1, fte_a_at(doc, wf))
+            return u
+
+        def _bh_count(doc):
+            cnt_b = len(hist_counts.get(doc, {}).get("BH_groups", set()))
+            for wf in c_fs:
+                if doc in temp[wf]['req_docs'] and week_has_bh(wf):
+                    cnt_b += 1
+            for wf, wd_doc in solved_a.items():
+                if wf not in locked_weeks and wd_doc == doc and week_has_bh(wf):
+                    cnt_b += 1
+            return cnt_b
+
+        # Pass 1: Transfer a week from an over-target consultant to an under-target consultant if legal
+        for _ in range(10):
+            improved = False
+            for f1 in swappable:
+                c1 = solved_a[f1]
+                u1 = _unit_load(c1)
+                cost1 = blk_days_val / max(0.1, fte_a_at(c1, f1))
+                best_c2, best_gain = None, 0.5
+                for c2 in week_base_candidates.get(f1, []):
+                    if c2 == c1:
+                        continue
+                    cost2 = blk_days_val / max(0.1, fte_a_at(c2, f1))
+                    u2 = _unit_load(c2)
+                    # Only transfer if it strictly reduces the max-imbalance gap
+                    old_spread = max(abs(u1), abs(u2))
+                    new_spread = max(abs(u1 - cost1), abs(u2 + cost2))
+                    gain = old_spread - new_spread
+                    if gain > best_gain and _gap_ok_for_cand(c2, f1, _weeks_for(c2), used_a_gap) and a_cross_b2b_pen(c2, f1) <= a_cross_b2b_pen(c1, f1):
+                        best_c2, best_gain = c2, gain
+                if best_c2 is not None:
+                    solved_a[f1] = best_c2
+                    improved = True
+                    break
+            if not improved:
+                break
+
+        # Pass 2: Equal-load BH swap (swap a BH week with a non-BH week between two consultants)
+        bh_swappable = [f for f in swappable if week_has_bh(f)]
+        non_bh_swappable = [f for f in swappable if not week_has_bh(f)]
+        for _ in range(12):
+            improved = False
+            for f_bh in bh_swappable:
+                c_hi = solved_a[f_bh]
+                bh_hi = _bh_count(c_hi)
+                if bh_hi <= 1:
+                    continue
+                for f_reg in non_bh_swappable:
+                    c_lo = solved_a[f_reg]
+                    if c_lo == c_hi or _bh_count(c_lo) + 1 >= bh_hi:
+                        continue
+                    if c_lo not in week_base_candidates.get(f_bh, []) or c_hi not in week_base_candidates.get(f_reg, []):
+                        continue
+                    if not _gap_ok_for_cand(c_lo, f_bh, _weeks_for(c_lo, exclude_f=f_reg), used_a_gap):
+                        continue
+                    if not _gap_ok_for_cand(c_hi, f_reg, _weeks_for(c_hi, exclude_f=f_bh), used_a_gap):
+                        continue
+                    if a_cross_b2b_pen(c_lo, f_bh) > a_cross_b2b_pen(c_hi, f_bh) or a_cross_b2b_pen(c_hi, f_reg) > a_cross_b2b_pen(c_lo, f_reg):
+                        continue
+                    solved_a[f_bh], solved_a[f_reg] = c_lo, c_hi
+                    improved = True
+                    break
+                if improved:
+                    break
+            if not improved:
+                break
 
     for f in c_fs:
         if temp[f]['locked']:
