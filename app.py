@@ -1190,9 +1190,12 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
 
         future_pressure = 0
         for other_f in unassigned_set:
-            if other_f == f:
+            if other_f == f or abs((other_f - f).days) >= min_gap_days:
                 continue
-            remaining = sum(1 for other_cand in week_base_candidates.get(other_f, []) if other_cand != cand and _gap_ok_for_cand(other_cand, other_f, assigned_by_doc.get(other_cand, []), min_gap_days))
+            remaining = sum(
+                1 for other_cand in week_base_candidates.get(other_f, [])
+                if other_cand != cand and _gap_ok_for_cand(other_cand, other_f, assigned_by_doc.get(other_cand, []), min_gap_days)
+            )
             if remaining == 0: future_pressure += 1000
             elif remaining == 1: future_pressure += 10
 
@@ -1282,15 +1285,27 @@ def generate_rota(leave_df, consultants, start_date, end_date, hist_counts, hist
         while strictly respecting leave & rest rules, leaving only impossible week(s) UNCOVERED."""
         assigned, assigned_by_doc, local_a_units, local_bh_groups = _init_a_state()
         unassigned = {f for f in c_fs if f not in assigned}
-        for f in sorted(unassigned):
-            cands = [cand for cand in week_base_candidates.get(f, []) if _gap_ok_for_cand(cand, f, assigned_by_doc.get(cand, []), min_gap_days)]
-            if not cands:
-                continue
-            cand = min(cands, key=lambda c: _a_candidate_score(c, f, unassigned, assigned_by_doc, local_a_units, local_bh_groups, min_gap_days))
-            assigned[f] = cand
-            assigned_by_doc.setdefault(cand, []).append(f)
-            local_a_units[cand] += 7 / max(0.1, fte_a_at(cand, f))
-            added_bh = get_week_bh_group(f) if week_has_bh(f) else None
+        while unassigned:
+            best_f, best_key, best_cands = None, None, None
+            impossible = []
+            for f in sorted(unassigned):
+                cands = [cand for cand in week_base_candidates.get(f, []) if _gap_ok_for_cand(cand, f, assigned_by_doc.get(cand, []), min_gap_days)]
+                if not cands:
+                    impossible.append(f)
+                    continue
+                key = (len(cands), -week_block_counts.get(f, 0), 0 if week_has_bh(f) else 1, f)
+                if best_key is None or key < best_key:
+                    best_f, best_key, best_cands = f, key, cands
+            for imp_f in impossible:
+                unassigned.discard(imp_f)
+            if best_f is None:
+                break
+            unassigned.discard(best_f)
+            cand = min(best_cands, key=lambda c: _a_candidate_score(c, best_f, unassigned, assigned_by_doc, local_a_units, local_bh_groups, min_gap_days))
+            assigned[best_f] = cand
+            assigned_by_doc.setdefault(cand, []).append(best_f)
+            local_a_units[cand] += 7 / max(0.1, fte_a_at(cand, best_f))
+            added_bh = get_week_bh_group(best_f) if week_has_bh(best_f) else None
             if added_bh:
                 local_bh_groups[cand].add(added_bh)
         return assigned
